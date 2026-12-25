@@ -1,0 +1,21 @@
+# Optional: trigger the Zoom attendance sync every 15 minutes.
+# Vercel's free (Hobby) plan only allows one cron run per day, so this free
+# GitHub Actions schedule calls the same protected endpoint more often.
+# Required repository secrets: APP_URL (e.g. https://shiftsync.vercel.app), CRON_SECRET.
+name: Zoom sync (every 15 min)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: ${{ vars.ENABLE_ZOOM_SYNC == 'true' }}
+    steps:
+      - name: Call sync endpoint
+        run: |
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.APP_URL }}/api/cron/zoom-sync"

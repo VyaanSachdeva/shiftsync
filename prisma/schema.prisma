@@ -1,0 +1,337 @@
+// ShiftSync — Prisma schema
+// ---------------------------------------------------------------------------
+// Conventions
+//  * All instants (timestamps) are stored in UTC (Postgres timestamptz).
+//  * Calendar dates (a roster day, leave days, week start) are stored as
+//    @db.Date and always mean the date in IST (Asia/Kolkata).
+//  * Shift templates hold wall-clock times in IST ("HH:mm"); the concrete UTC
+//    start/end of each assignment is computed and stored on the Assignment.
+// ---------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- Enums ----------
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum TeamName {
+  VOUCHERS
+  TICKETING
+}
+
+enum ShiftPattern {
+  MORNING
+  UK_IST
+  SPANISH_IST
+}
+
+enum WeekStatus {
+  DRAFT
+  PUBLISHED
+}
+
+enum AssignmentSource {
+  AUTO
+  MANUAL
+  SWAP
+}
+
+enum SwapType {
+  DAY // one shift is exchanged / covered
+  WEEK // two agents exchange their fixed weekly timing
+}
+
+enum SwapStatus {
+  PENDING_PEER // waiting for the coworker to accept
+  PENDING_ADMIN // coworker accepted, waiting for admin
+  APPROVED
+  REJECTED // rejected by admin
+  DECLINED // declined by the coworker
+  CANCELLED // withdrawn by the requester
+}
+
+enum LeaveType {
+  CASUAL
+  SICK
+  EARNED
+  UNPAID
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum AttendanceStatus {
+  PENDING // shift not finished / not enough data yet
+  PRESENT
+  LATE
+  EARLY_LEAVE
+  ABSENT
+  ON_LEAVE
+}
+
+enum AttendanceSource {
+  ZOOM_API
+  CSV
+  MANUAL
+  MOCK // synthetic demo data (never mixed up with real Zoom data)
+}
+
+enum PriorityRule {
+  SENIORITY
+  ROTATION
+  FIRST_COME
+}
+
+enum LeaveHoursPolicy {
+  COUNT // approved paid leave days count toward the weekly minimum
+  EXCUSE // approved leave days reduce the weekly minimum pro rata
+}
+
+// ---------- Models ----------
+
+model User {
+  id               String   @id @default(cuid())
+  name             String
+  email            String   @unique
+  zoomEmail        String?  @unique
+  passwordHash     String
+  role             Role     @default(USER)
+  teamId           String?
+  team             Team?    @relation(fields: [teamId], references: [id])
+  joinDate         DateTime @db.Date
+  contractMinHours Int      @default(40)
+  active           Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  weeklyTimings   WeeklyTiming[]
+  assignments     Assignment[]
+  weekendRotation WeekendRotation?
+  preferences     Preference[]
+  swapsSent       SwapRequest[]    @relation("SwapFrom")
+  swapsReceived   SwapRequest[]    @relation("SwapTo")
+  leaveRequests   LeaveRequest[]   @relation("LeaveRequester")
+  leaveDecisions  LeaveRequest[]   @relation("LeaveDecider")
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+}
+
+model Team {
+  id              String         @id @default(cuid())
+  name            TeamName       @unique
+  displayName     String
+  // Timing patterns this team may be scheduled on (rule engine input).
+  allowedPatterns ShiftPattern[]
+  // Whether night shift templates are allowed at all for this team.
+  allowNight      Boolean        @default(false)
+  users           User[]
+  weekendRotation WeekendRotation[]
+}
+
+model ShiftTemplate {
+  id           String       @id @default(cuid())
+  name         String       @unique
+  pattern      ShiftPattern
+  startTimeIST String // "HH:mm" in IST
+  endTimeIST   String // "HH:mm" in IST; earlier than start => ends next day
+  breakMinutes Int          @default(60) // unpaid break, excluded from hours
+  isNight      Boolean      @default(false)
+  active       Boolean      @default(true)
+
+  weeklyTimings WeeklyTiming[]
+  assignments   Assignment[]
+}
+
+model Week {
+  id          String     @id @default(cuid())
+  weekStart   DateTime   @unique @db.Date // Monday (IST)
+  status      WeekStatus @default(DRAFT)
+  publishedAt DateTime?
+  publishedBy String?
+  // Generator notes (e.g. preferences that could not be honoured).
+  notes       String[]   @default([])
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  weeklyTimings WeeklyTiming[]
+  assignments   Assignment[]
+  preferences   Preference[]
+}
+
+/// The ONE fixed shift timing an agent works for the whole week.
+model WeeklyTiming {
+  id         String        @id @default(cuid())
+  weekId     String
+  week       Week          @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  templateId String
+  template   ShiftTemplate @relation(fields: [templateId], references: [id])
+
+  @@unique([weekId, userId])
+}
+
+model Assignment {
+  id         String           @id @default(cuid())
+  weekId     String
+  week       Week             @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date       DateTime         @db.Date // IST calendar date the shift starts on
+  templateId String
+  template   ShiftTemplate    @relation(fields: [templateId], references: [id])
+  startUtc   DateTime
+  endUtc     DateTime
+  isWeekend  Boolean          @default(false)
+  source     AssignmentSource @default(AUTO)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  attendance     AttendanceLog?
+  swapsFrom      SwapRequest[]  @relation("SwapFromAssignment")
+  swapsTo        SwapRequest[]  @relation("SwapToAssignment")
+
+  @@unique([userId, date]) // one shift per agent per day
+  @@index([weekId])
+  @@index([date])
+}
+
+model WeekendRotation {
+  id                  String    @id @default(cuid())
+  userId              String    @unique
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teamId              String
+  team                Team      @relation(fields: [teamId], references: [id])
+  weekendsWorkedCount Int       @default(0)
+  lastWeekendDate     DateTime? @db.Date
+  updatedAt           DateTime  @updatedAt
+}
+
+model Preference {
+  id               String       @id @default(cuid())
+  weekId           String
+  week             Week         @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  userId           String
+  user             User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  preferredPattern ShiftPattern
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([weekId, userId])
+}
+
+model SwapRequest {
+  id               String      @id @default(cuid())
+  type             SwapType    @default(DAY)
+  fromUserId       String
+  fromUser         User        @relation("SwapFrom", fields: [fromUserId], references: [id], onDelete: Cascade)
+  fromAssignmentId String
+  fromAssignment   Assignment  @relation("SwapFromAssignment", fields: [fromAssignmentId], references: [id], onDelete: Cascade)
+  toUserId         String
+  toUser           User        @relation("SwapTo", fields: [toUserId], references: [id], onDelete: Cascade)
+  // Optional: the coworker's shift given in exchange (DAY swaps only).
+  toAssignmentId   String?
+  toAssignment     Assignment? @relation("SwapToAssignment", fields: [toAssignmentId], references: [id], onDelete: Cascade)
+  status           SwapStatus  @default(PENDING_PEER)
+  reason           String?
+  decisionNote     String?
+  decidedById      String?
+  decidedAt        DateTime?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  @@index([status])
+}
+
+model LeaveRequest {
+  id           String        @id @default(cuid())
+  userId       String
+  user         User          @relation("LeaveRequester", fields: [userId], references: [id], onDelete: Cascade)
+  startDate    DateTime      @db.Date
+  endDate      DateTime      @db.Date
+  type         LeaveType
+  reason       String
+  status       RequestStatus @default(PENDING)
+  decisionNote String?
+  decidedById  String?
+  decidedBy    User?         @relation("LeaveDecider", fields: [decidedById], references: [id])
+  decidedAt    DateTime?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([userId, status])
+}
+
+model AttendanceLog {
+  id                String           @id @default(cuid())
+  assignmentId      String           @unique
+  assignment        Assignment       @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  firstActivity     DateTime?
+  lastActivity      DateTime?
+  status            AttendanceStatus @default(PENDING)
+  lateMinutes       Int              @default(0)
+  earlyLeaveMinutes Int              @default(0)
+  workedMinutes     Int              @default(0)
+  source            AttendanceSource
+  // When an admin corrects a record, automated syncs must not overwrite it.
+  manualOverride    Boolean          @default(false)
+  note              String?
+  updatedAt         DateTime         @updatedAt
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action    String // e.g. ASSIGNMENT_UPDATE, ATTENDANCE_CORRECT
+  entity    String // e.g. Assignment, AttendanceLog
+  entityId  String
+  change    Json // { before, after } or other structured detail
+  reason    String?
+  timestamp DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([timestamp])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+}
+
+/// Single-row settings table (id is always "global").
+model Settings {
+  id                  String           @id @default("global")
+  graceMinutes        Int              @default(10) // late after start + grace
+  absentAfterMinutes  Int              @default(120) // no activity by then => absent
+  earlyLeaveMinutes   Int              @default(15) // left > this before end => early leave
+  minCoverageWeekday  Int              @default(3) // min agents per shift template per weekday
+  minCoverageWeekend  Int              @default(2) // min agents per shift template per weekend day
+  priorityRule        PriorityRule     @default(SENIORITY)
+  leaveHoursPolicy    LeaveHoursPolicy @default(COUNT)
+  weekendLookbackWeeks Int             @default(12) // fairness window
+  zoomSyncInterval    Int              @default(15) // minutes (informational for cron setup)
+  updatedAt           DateTime         @updatedAt
+}
